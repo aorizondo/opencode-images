@@ -1,0 +1,83 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    paths: [Dockerfile, entrypoint.sh, .github/workflows/build.yml]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Reconstruir aunque la versión ya exista
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 6 * * *" # diario: publica si hay OpenCode o browse nuevos
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/opencode-images
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolver versiones
+        id: v
+        run: |
+          oc=$(curl -fsSL https://opencode.ai/update/api/latest/cli/npm | jq -r .version)
+          br=$(npm view @opencode/browse version)
+          node=$(curl -fsSL https://nodejs.org/dist/index.json | jq -r '[.[] | select(.version | startswith("v24."))][0].version | ltrimstr("v")')
+          [ -n "$oc" ] && [ -n "$br" ] && [ -n "$node" ]
+          echo "opencode=$oc" >> "$GITHUB_OUTPUT"
+          echo "browse=$br" >> "$GITHUB_OUTPUT"
+          echo "node=$node" >> "$GITHUB_OUTPUT"
+          echo "tag=$oc-browse$br" >> "$GITHUB_OUTPUT"
+          echo "OpenCode $oc · browse $br · Node $node"
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: ¿Ya publicada?
+        id: exists
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ] && docker manifest inspect "$IMAGE:${{ steps.v.outputs.tag }}" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"; echo "Sin cambios: $IMAGE:${{ steps.v.outputs.tag }} ya existe"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-buildx-action@v3
+        if: steps.exists.outputs.skip != 'true'
+
+      - uses: docker/build-push-action@v6
+        if: steps.exists.outputs.skip != 'true'
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          build-args: |
+            OPENCODE_VERSION=${{ steps.v.outputs.opencode }}
+            BROWSE_VERSION=${{ steps.v.outputs.browse }}
+            NODE_VERSION=${{ steps.v.outputs.node }}
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ steps.v.outputs.opencode }}
+            ${{ env.IMAGE }}:${{ steps.v.outputs.tag }}
+          labels: |
+            org.opencode.version=${{ steps.v.outputs.opencode }}
+            org.opencode.browse.version=${{ steps.v.outputs.browse }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Prueba rápida
+        if: steps.exists.outputs.skip != 'true'
+        run: |
+          docker run --rm "$IMAGE:${{ steps.v.outputs.tag }}" bash -lc 'id && sudo -n true && opencode --version && browse --help >/dev/null && echo OK'

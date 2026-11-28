@@ -1,0 +1,60 @@
+# OpenCode V2 + browse sobre Debian slim, usuario no root "opencode" con sudo sin contraseña.
+FROM debian:trixie-slim
+
+ARG OPENCODE_VERSION=2.4.2
+ARG BROWSE_VERSION=0.1.5
+ARG NODE_VERSION=24.22.3
+ARG USERNAME=opencode
+ARG USER_UID=1000
+ARG USER_GID=1000
+
+LABEL org.opencontainers.image.source="https://github.com/aorizondo/opencode-images" \
+      org.opencontainers.image.description="OpenCode V2 + @opencode/browse on Debian trixie-slim (non-root user with sudo)" \
+      org.opencontainers.image.licenses="MIT"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      bash coreutils findutils grep sed gawk diffutils less procps util-linux tzdata sudo tini \
+      git git-lfs openssh-client gh curl ca-certificates jq xz-utils unzip zip file \
+      python3 python3-pip python3-venv build-essential pkg-config sqlite3 \
+      ripgrep fd-find ffmpeg poppler-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf "$(command -v fdfind)" /usr/local/bin/fd
+
+# Node.js (glibc, oficial)
+RUN curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" \
+      | tar -xJ -C /usr/local --strip-components=1 \
+    && node --version && npm --version
+
+# OpenCode V2 (instalador oficial, versión fijada)
+RUN curl -fsSL https://opencode.ai/v2/install -o /tmp/opencode-install.sh \
+    && bash /tmp/opencode-install.sh --no-modify-path --version "${OPENCODE_VERSION}" \
+    && mv /root/.opencode/bin/opencode /usr/local/bin/opencode \
+    && rm -rf /root/.opencode /tmp/opencode-install.sh /root/.npm \
+    && opencode --version
+
+# browse de opencode.ai (CLI global: browse / opencode-browser)
+RUN npm install -g "@opencode/browse@${BROWSE_VERSION}" && npm cache clean --force && rm -rf /root/.npm \
+    && command -v browse
+
+# Usuario no root con sudo sin contraseña
+RUN groupadd --gid "${USER_GID}" "${USERNAME}" \
+    && useradd --uid "${USER_UID}" --gid "${USER_GID}" --create-home --shell /bin/bash "${USERNAME}" \
+    && echo "${USERNAME} ALL=(ALL) NOPASSWD:ALL" > "/etc/sudoers.d/${USERNAME}" \
+    && chmod 0440 "/etc/sudoers.d/${USERNAME}" \
+    && mkdir -p /workspace && chown "${USER_UID}:${USER_GID}" /workspace
+
+COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
+
+ENV SHELL=/bin/bash \
+    HOME=/home/opencode \
+    PATH=/home/opencode/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    OPENCODE_PORT=4096 \
+    OPENCODE_BROWSER_AUTO_UPDATE=off
+
+USER ${USERNAME}
+WORKDIR /workspace
+EXPOSE 4096
+VOLUME ["/home/opencode", "/workspace"]
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"]
+CMD ["opencode", "serve", "--hostname", "0.0.0.0", "--port", "4096"]
