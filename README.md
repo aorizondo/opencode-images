@@ -11,7 +11,7 @@ Imagen Docker de [OpenCode](https://opencode.ai) V2 lista para Easypanel o Docke
 ```
 ghcr.io/aorizondo/opencode-images:latest
 ghcr.io/aorizondo/opencode-images:<opencode>            # p. ej. 2.4.2
-ghcr.io/aorizondo/opencode-images:<opencode>-browse<v>  # p. ej. 2.4.2-browse0.1.5 (inmutable)
+ghcr.io/aorizondo/opencode-images:<opencode>-browse<v>  # p. ej. 2.4.2-browse0.1.5 (fijar esta en producción)
 ```
 
 GitHub Actions revisa a diario si hay nueva versión de OpenCode o de browse y publica la imagen. También se lanza a mano (*Actions → build → Run workflow*).
@@ -45,11 +45,12 @@ docker run -d --name opencode -p 4096:4096 \
 1. Servicio App → *Source*: **Docker Image** `ghcr.io/aorizondo/opencode-images:<etiqueta>`.
 2. *Mounts* → **Volume**: `home` → `/home/opencode` y `workspace` → `/workspace`.
 3. *Domains* → puerto **4096**.
-4. *Deploy → Command*: vacío para usar el de la imagen. **Ojo**: en Easypanel el *Command* sustituye al `ENTRYPOINT`; si lo personalizas, empieza por el entrypoint:
+4. `docker exec` no pasa por el entrypoint: para ver `~/.local/bin` usa `docker exec -it <c> bash -l`.
+5. *Deploy → Command*: vacío para usar el de la imagen. **Ojo**: en Easypanel el *Command* sustituye al `ENTRYPOINT`; si lo personalizas, empieza por el entrypoint:
    ```
    /usr/local/bin/entrypoint.sh opencode serve --hostname 0.0.0.0 --port 4096 --cors https://tu-dominio/
    ```
-5. Actualizar = cambiar la etiqueta y *Deploy*. Los volúmenes se conservan.
+6. Actualizar = cambiar la etiqueta y *Deploy*. Los volúmenes se conservan.
 
 ## Entrypoint
 

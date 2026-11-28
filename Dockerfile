@@ -44,6 +44,10 @@ RUN groupadd --gid "${USER_GID}" "${USERNAME}" \
     && mkdir -p /workspace && chown "${USER_UID}:${USER_GID}" /workspace
 
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
+# Shells de login (bash -l, docker exec … bash -l) reinician PATH desde /etc/profile: recuperar ~/.local/bin
+RUN printf '%s\n' 'case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH" ;; esac' \
+      'case ":$PATH:" in *":/usr/local/sbin:"*) ;; *) PATH="/usr/local/sbin:$PATH" ;; esac' 'export PATH' \
+      > /etc/profile.d/10-local-bin.sh
 
 ENV SHELL=/bin/bash \
     HOME=/home/opencode \
