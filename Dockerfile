@@ -42,7 +42,9 @@ RUN groupadd --gid "${USER_GID}" "${USERNAME}" \
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
 # Guard de telemetría de Claude Code (copia vendorizada de acp-openai-gateway; lo
 # arranca el entrypoint como root, con el node de la imagen, antes del servicio)
-COPY --chmod=0644 otel-guard/otel-guard.mjs /usr/local/lib/otel-guard/otel-guard.mjs
+# Se copia el directorio entero: con un fichero suelto, BuildKit aplicaba el --chmod también al
+# directorio padre que crea (0644, sin x) y el usuario no podía entrar en él.
+COPY --chmod=0755 otel-guard/ /usr/local/lib/otel-guard/
 # Shells de login (bash -l, docker exec … bash -l) reinician PATH desde /etc/profile: recuperar ~/.local/bin
 RUN printf '%s\n' 'case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH" ;; esac' \
       'case ":$PATH:" in *":/usr/local/sbin:"*) ;; *) PATH="/usr/local/sbin:$PATH" ;; esac' 'export PATH' \
