@@ -81,3 +81,19 @@ jobs:
         if: steps.exists.outputs.skip != 'true'
         run: |
           docker run --rm "$IMAGE:${{ steps.v.outputs.tag }}" bash -lc 'id && sudo -n true && opencode --version && browse --help >/dev/null && echo OK'
+          # Arranque con el CMD por defecto (opencode service start): 0.0.0.0:4096, auth, log en stdout y parada limpia
+          docker run -d --name smoke -p 4096:4096 -e OPENCODE_PASSWORD=smoke \
+            -e OPENCODE_CORS="https://a.example/, https://b.example" "$IMAGE:${{ steps.v.outputs.tag }}"
+          for i in $(seq 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -u opencode:smoke http://127.0.0.1:4096/ || true)
+            [ "$code" = "200" ] && break; sleep 2
+          done
+          docker logs smoke 2>&1 | tail -30
+          [ "$code" = "200" ] || { echo "el servicio no responde (HTTP $code)"; exit 1; }
+          curl -fsS -u opencode:smoke http://127.0.0.1:4096/ | grep -qi '<html' || { echo "no sirve la web"; exit 1; }
+          [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4096/api/session)" != "200" ] || { echo "API sin auth"; exit 1; }
+          docker exec smoke opencode service status | grep -q 4096 || { echo "service status no lo ve"; exit 1; }
+          [ "$(docker logs smoke 2>&1 | wc -l)" -gt 3 ] || { echo "el log no llega a stdout"; exit 1; }
+          docker stop -t 20 smoke
+          [ "$(docker inspect -f '{{.State.ExitCode}}' smoke)" = "0" ] || { docker logs smoke 2>&1 | tail -10; echo "parada no limpia"; exit 1; }
+          docker rm smoke

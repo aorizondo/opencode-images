@@ -52,6 +52,7 @@ RUN printf '%s\n' 'case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.
 ENV SHELL=/bin/bash \
     HOME=/home/opencode \
     PATH=/home/opencode/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    OPENCODE_HOSTNAME=0.0.0.0 \
     OPENCODE_PORT=4096 \
     OPENCODE_BROWSER_AUTO_UPDATE=off
 
@@ -61,4 +62,6 @@ EXPOSE 4096
 VOLUME ["/home/opencode", "/workspace"]
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"]
-CMD ["opencode", "serve", "--hostname", "0.0.0.0", "--port", "4096"]
+# El entrypoint configura el servicio (service.json) desde OPENCODE_HOSTNAME/PORT/CORS/PASSWORD,
+# lo arranca y vuelca su log a stdout
+CMD ["opencode", "service", "start"]
