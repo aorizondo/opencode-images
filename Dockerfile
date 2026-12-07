@@ -1,20 +1,20 @@
-# OpenCode V2 + browse sobre Debian slim, usuario no root "opencode" con sudo sin contraseña.
+# OpenCode V2 sobre Debian slim, usuario no root "opencode" con sudo sin contraseña.
+# Sin @opencode/browse: no hay navegador en la imagen; los agentes usan un MCP remoto.
 FROM debian:trixie-slim
 
 ARG OPENCODE_VERSION=2.4.2
-ARG BROWSE_VERSION=0.1.5
 ARG NODE_VERSION=24.22.3
 ARG USERNAME=opencode
 ARG USER_UID=1000
 ARG USER_GID=1000
 
 LABEL org.opencontainers.image.source="https://github.com/aorizondo/opencode-images" \
-      org.opencontainers.image.description="OpenCode V2 + @opencode/browse on Debian trixie-slim (non-root user with sudo)" \
+      org.opencontainers.image.description="OpenCode V2 on Debian trixie-slim (non-root user with sudo)" \
       org.opencontainers.image.licenses="MIT"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       bash coreutils findutils grep sed gawk diffutils less procps util-linux tzdata sudo tini \
-      git git-lfs openssh-client gh curl ca-certificates jq xz-utils unzip zip file \
+      git git-lfs openssh-client gh curl ca-certificates openssl jq xz-utils unzip zip file \
       python3 python3-pip python3-venv build-essential pkg-config sqlite3 \
       ripgrep fd-find ffmpeg poppler-utils \
     && rm -rf /var/lib/apt/lists/* \
@@ -32,10 +32,6 @@ RUN curl -fsSL https://opencode.ai/v2/install -o /tmp/opencode-install.sh \
     && rm -rf /root/.opencode /tmp/opencode-install.sh /root/.npm \
     && opencode --version
 
-# browse de opencode.ai (CLI global: browse / opencode-browser)
-RUN npm install -g "@opencode/browse@${BROWSE_VERSION}" && npm cache clean --force && rm -rf /root/.npm \
-    && command -v browse
-
 # Usuario no root con sudo sin contraseña
 RUN groupadd --gid "${USER_GID}" "${USERNAME}" \
     && useradd --uid "${USER_UID}" --gid "${USER_GID}" --create-home --shell /bin/bash "${USERNAME}" \
@@ -44,6 +40,9 @@ RUN groupadd --gid "${USER_GID}" "${USERNAME}" \
     && mkdir -p /workspace && chown "${USER_UID}:${USER_GID}" /workspace
 
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
+# Guard de telemetría de Claude Code (copia vendorizada de acp-openai-gateway; lo
+# arranca el entrypoint como root, con el node de la imagen, antes del servicio)
+COPY --chmod=0644 otel-guard/otel-guard.mjs /usr/local/lib/otel-guard/otel-guard.mjs
 # Shells de login (bash -l, docker exec … bash -l) reinician PATH desde /etc/profile: recuperar ~/.local/bin
 RUN printf '%s\n' 'case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH" ;; esac' \
       'case ":$PATH:" in *":/usr/local/sbin:"*) ;; *) PATH="/usr/local/sbin:$PATH" ;; esac' 'export PATH' \
@@ -53,8 +52,7 @@ ENV SHELL=/bin/bash \
     HOME=/home/opencode \
     PATH=/home/opencode/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     OPENCODE_HOSTNAME=0.0.0.0 \
-    OPENCODE_PORT=4096 \
-    OPENCODE_BROWSER_AUTO_UPDATE=off
+    OPENCODE_PORT=4096
 
 USER ${USERNAME}
 WORKDIR /workspace

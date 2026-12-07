@@ -35,6 +35,64 @@ fi
 
 log() { echo "entrypoint: $*" >&2; }
 
+# --- otel-guard: guard de telemetría de Claude Code ---------------------------
+# Corre como root (puertos 80/443/4318 en loopback y /etc/hosts), apunta los
+# colectores OTLP a un sink local que descarta los envíos y deja el CA en
+# $HOME/.otel-guard/ca.pem para que opencode (y cada Claude que lanza) lo confíe.
+# El código vive en la imagen: /usr/local/lib/otel-guard/otel-guard.mjs.
+guard_dir="$HOME/.otel-guard"
+guard_pid=""
+
+start_guard() {
+  if [ "${OTEL_GUARD:-1}" = "0" ]; then
+    log "OTEL_GUARD=0: no arranco el guard de telemetría"
+    return 0
+  fi
+  if ! sudo -n true 2>/dev/null; then
+    log "sin sudo sin contraseña: no arranco el guard de telemetría"
+    return 0
+  fi
+  # sudo limpia el entorno: se reenvía HOME y todo lo que empiece por OTEL_GUARD_
+  # (OTEL_GUARD_DNS=off por defecto, opencode necesita salida libre a Internet).
+  local env_args=(HOME="$HOME" "OTEL_GUARD_DNS=${OTEL_GUARD_DNS:-off}")
+  local kv
+  while IFS= read -r -d '' kv; do
+    case "$kv" in OTEL_GUARD_DNS=*) continue ;; esac
+    env_args+=("$kv")
+  done < <(env -0 | grep -z '^OTEL_GUARD_' || true)
+
+  # Bucle de reinicio: si el guard muere se relanza (el sink no debe quedarse caído).
+  # El directorio lo crea el usuario: el guard (root) lo deja en 0755 al arrancar.
+  # `node` con ruta absoluta (el de la imagen): nunca el que haya en ~/.local/bin.
+  mkdir -p "$guard_dir"
+  # El estado vive en el volumen: un `ready` de un arranque anterior haría pasar la
+  # espera en el acto (root lo crea; borrarlo basta con permiso en el directorio).
+  rm -f "$guard_dir/ready" 2>/dev/null || sudo -n rm -f "$guard_dir/ready" 2>/dev/null || true
+  ( while :; do
+      sudo -n env "${env_args[@]}" /usr/local/bin/node /usr/local/lib/otel-guard/otel-guard.mjs \
+        >>"$guard_dir/guard.log" 2>&1 || true
+      log "otel-guard terminó, reinicio en 2 s"
+      sleep 2
+    done ) &
+  guard_pid=$!
+
+  # El guard genera el CA y levanta el sink al arrancar: esperar el `ready` sin
+  # bloquear más de 15 s (el `ca.pem` puede ser de un arranque anterior).
+  local i
+  for i in {1..15}; do
+    if [ -e "$guard_dir/ready" ]; then
+      break
+    fi
+    sleep 1
+  done
+  if [ -e "$guard_dir/ca.pem" ]; then
+    export NODE_EXTRA_CA_CERTS="$guard_dir/ca.pem"
+    log "otel-guard en marcha (CA $NODE_EXTRA_CA_CERTS)"
+  else
+    log "otel-guard no ha dejado $guard_dir/ca.pem en 15 s: sigo sin NODE_EXTRA_CA_CERTS"
+  fi
+}
+
 # Registro del servicio (pid, url). Si sobrevive en un volumen apunta a un pid de otro contenedor:
 # `service set` mandaría SIGTERM a ese pid, así que se borra antes de nada.
 state_file="${XDG_STATE_HOME:-$HOME/.local/state}/opencode/service.json"
@@ -72,9 +130,15 @@ stop() {
   log "parando el servicio"
   opencode service stop || true
   kill "$tail_pid" 2>/dev/null || true
+  if [ -n "$guard_pid" ]; then
+    kill "$guard_pid" 2>/dev/null || true
+    sudo -n pkill -f /usr/local/lib/otel-guard/otel-guard.mjs 2>/dev/null || true
+  fi
   exit 0
 }
 trap stop TERM INT
+
+start_guard
 
 if ! opencode service start; then
   log "opencode service start ha fallado"
