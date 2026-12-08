@@ -1,10 +1,10 @@
-# OpenCode V2 sobre Debian slim, usuario no root "opencode" con sudo sin contraseña.
+# OpenCode V2 sobre Debian slim, usuario no root "agent" con sudo sin contraseña.
 # Sin @opencode/browse: no hay navegador en la imagen; los agentes usan un MCP remoto.
 FROM debian:trixie-slim
 
 ARG OPENCODE_VERSION=2.4.2
 ARG NODE_VERSION=24.22.3
-ARG USERNAME=opencode
+ARG USERNAME=agent
 ARG USER_UID=1000
 ARG USER_GID=1000
 
@@ -32,9 +32,9 @@ RUN curl -fsSL https://opencode.ai/v2/install -o /tmp/opencode-install.sh \
     && rm -rf /root/.opencode /tmp/opencode-install.sh /root/.npm \
     && opencode --version
 
-# Usuario no root con sudo sin contraseña
+# Usuario no root "agent" con sudo sin contraseña (HOME /home/agent)
 RUN groupadd --gid "${USER_GID}" "${USERNAME}" \
-    && useradd --uid "${USER_UID}" --gid "${USER_GID}" --create-home --shell /bin/bash "${USERNAME}" \
+    && useradd --uid "${USER_UID}" --gid "${USER_GID}" --create-home --home-dir /home/agent --shell /bin/bash "${USERNAME}" \
     && echo "${USERNAME} ALL=(ALL) NOPASSWD:ALL" > "/etc/sudoers.d/${USERNAME}" \
     && chmod 0440 "/etc/sudoers.d/${USERNAME}" \
     && mkdir -p /workspace && chown "${USER_UID}:${USER_GID}" /workspace
@@ -51,15 +51,15 @@ RUN printf '%s\n' 'case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.
       > /etc/profile.d/10-local-bin.sh
 
 ENV SHELL=/bin/bash \
-    HOME=/home/opencode \
-    PATH=/home/opencode/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    HOME=/home/agent \
+    PATH=/home/agent/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     OPENCODE_HOSTNAME=0.0.0.0 \
     OPENCODE_PORT=4096
 
 USER ${USERNAME}
 WORKDIR /workspace
 EXPOSE 4096
-VOLUME ["/home/opencode", "/workspace"]
+VOLUME ["/home/agent", "/workspace"]
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"]
 # El entrypoint configura el servicio (service.json) desde OPENCODE_HOSTNAME/PORT/CORS/PASSWORD,

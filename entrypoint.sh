@@ -150,9 +150,30 @@ pid="$(jq -r '.pid // empty' "$state_file")"
 log "servicio en marcha (pid $pid)"
 
 # El servicio no es hijo de este proceso (lo lanza `service start`); tini lo adopta y recoge al salir.
-while kill -0 "$pid" 2>/dev/null; do
-  sleep 5 & wait $! || true
+# `opencode service restart` (p. ej. con docker exec) para el servicio y arranca otro con otro pid: si en
+# OPENCODE_RESTART_GRACE segundos (60 por defecto) el registro trae un pid nuevo y vivo, se sigue a ese.
+# Si no (caída o `service stop`), el contenedor sale con 1 y Docker lo reinicia, como antes.
+restart_grace="${OPENCODE_RESTART_GRACE:-60}"
+while :; do
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep 5 & wait $! || true
+  done
+  log "el servicio (pid $pid) ha terminado; espero hasta ${restart_grace} s por si es un reinicio"
+  old_pid="$pid"
+  pid=""
+  waited=0
+  while [ "$waited" -lt "$restart_grace" ]; do
+    sleep 1 & wait $! || true
+    waited=$((waited + 1))
+    new_pid="$(jq -r '.pid // empty' "$state_file" 2>/dev/null || true)"
+    if [ -n "$new_pid" ] && [ "$new_pid" != "$old_pid" ] && kill -0 "$new_pid" 2>/dev/null; then
+      pid="$new_pid"
+      break
+    fi
+  done
+  [ -n "$pid" ] || break
+  log "servicio reiniciado (pid $pid)"
 done
-log "el servicio (pid $pid) ha terminado"
+log "el servicio no ha vuelto en ${restart_grace} s"
 kill "$tail_pid" 2>/dev/null || true
 exit 1
