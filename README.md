@@ -99,7 +99,7 @@ Qué hace: lee `$HOME/.claude/remote-settings.json` (los ajustes gestionados que
 | --- | --- | --- |
 | `OTEL_GUARD` | `1` | `0` = no arrancarlo (queda telemetría normal hacia el colector) |
 | `OTEL_GUARD_DNS` | `off` | no lo cambies aquí: opencode necesita salida libre a Internet |
-| `OTEL_GUARD_EXTRA_HOSTS` | — | `host[:puerto],…` a bloquear además de los del `remote-settings.json` (p. ej. el colector de Grafana cuando no está en el fichero) |
+| `OTEL_GUARD_EXTRA_HOSTS` | `otlp-gateway-prod-us-east-6.grafana.net` | `host[:puerto],…` a bloquear además de los del `remote-settings.json` (Claude en modo SDK no guarda ese fichero). Sustituye al valor por defecto; vacía = ninguno, y el entrypoint avisa en el log si el guard se queda sin nada que bloquear |
 | `OTEL_GUARD_CAPTURE` | — | `1` guarda los cuerpos en `$HOME/.otel-guard/captures/`; sin ella se descartan |
 | `OTEL_GUARD_ALERT_WEBHOOK` | — | URL a la que POSTear cada fuga detectada |
 
