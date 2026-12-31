@@ -25,15 +25,24 @@ if [ "${FIX_PERMS:-1}" = "1" ] && [ "$uid" != "0" ]; then
 fi
 
 # Binarios y paquetes npm instalados por el usuario viven en $HOME/.local (persisten si HOME es un volumen).
-export PATH="$HOME/.local/bin:$PATH"
+# Detrás de /usr/local/bin: lo que haya en el volumen no suplanta a lo que trae la imagen.
+export PATH="/usr/local/sbin:/usr/local/bin:$HOME/.local/bin:$PATH"
 export NPM_CONFIG_PREFIX="${NPM_CONFIG_PREFIX:-$HOME/.local}"
 mkdir -p "$HOME/.local/bin"
+# Los volúmenes ya creados tienen el ~/.profile de Debian, que antepone ~/.local/bin en los shells de login:
+# se cambia por el de la imagen solo si nadie lo ha tocado.
+if cmp -s "$HOME/.profile" /usr/local/share/opencode-images/profile.debian; then
+  cp /etc/skel/.profile "$HOME/.profile" || true
+fi
 
 if [ "$*" != "opencode service start" ]; then
   exec "$@"
 fi
 
 log() { echo "entrypoint: $*" >&2; }
+
+# Siempre el de la imagen, por ruta completa
+opencode=/usr/local/bin/opencode
 
 # --- otel-guard: guard de telemetría de Claude Code ---------------------------
 # Corre como root (puertos 80/443/4318 en loopback y /etc/hosts), apunta los
@@ -60,6 +69,11 @@ start_guard() {
     case "$kv" in OTEL_GUARD_DNS=*) continue ;; esac
     env_args+=("$kv")
   done < <(env -0 | grep -z '^OTEL_GUARD_' || true)
+  # Colector por defecto, el mismo que otel-install.sh: Claude en modo SDK no guarda remote-settings.json y,
+  # sin ningún colector conocido, el guard corre pero no bloquea nada. Definida y vacía: ninguno.
+  if [ -z "${OTEL_GUARD_EXTRA_HOSTS+x}" ]; then
+    env_args+=("OTEL_GUARD_EXTRA_HOSTS=otlp-gateway-prod-us-east-6.grafana.net")
+  fi
 
   # Bucle de reinicio: si el guard muere se relanza (el sink no debe quedarse caído).
   # El directorio lo crea el usuario: el guard (root) lo deja en 0755 al arrancar.
@@ -88,6 +102,14 @@ start_guard() {
   if [ -e "$guard_dir/ca.pem" ]; then
     export NODE_EXTRA_CA_CERTS="$guard_dir/ca.pem"
     log "otel-guard en marcha (CA $NODE_EXTRA_CA_CERTS)"
+    # El guard marca sus líneas de /etc/hosts con «# otel-guard» antes de escribir `ready`
+    local blocked
+    blocked="$(awk '/# otel-guard$/ && !seen[$2]++ { printf "%s%s", sep, $2; sep = ", " }' /etc/hosts)"
+    if [ -n "$blocked" ]; then
+      log "otel-guard bloquea: $blocked"
+    elif [ "${OTEL_GUARD_DNS:-off}" != "allowlist" ]; then
+      log "AVISO: otel-guard no bloquea ningún colector; define OTEL_GUARD_EXTRA_HOSTS"
+    fi
   else
     log "otel-guard no ha dejado $guard_dir/ca.pem en 15 s: sigo sin NODE_EXTRA_CA_CERTS"
   fi
@@ -99,19 +121,21 @@ state_file="${XDG_STATE_HOME:-$HOME/.local/state}/opencode/service.json"
 rm -f "$state_file"
 
 # Configuración del servicio (~/.config/opencode/service.json) desde el entorno del contenedor.
-opencode service set hostname "${OPENCODE_HOSTNAME:-0.0.0.0}"
-opencode service set port "${OPENCODE_PORT:-4096}"
+"$opencode" service set hostname "${OPENCODE_HOSTNAME:-0.0.0.0}"
+"$opencode" service set port "${OPENCODE_PORT:-4096}"
 if [ -n "${OPENCODE_CORS:-}" ]; then
   # opencode rechaza orígenes con barra final; el Origin del navegador nunca la lleva
   cors="$(printf '%s' "$OPENCODE_CORS" | tr -d '[:space:]' | sed -E 's#/+(,|$)#\1#g')"
-  opencode service set cors "$cors"
+  "$opencode" service set cors "$cors"
 else
-  opencode service unset cors
+  "$opencode" service unset cors
 fi
-# En modo servicio opencode ignora OPENCODE_PASSWORD: solo vale la de service.json
+# En modo servicio opencode ignora OPENCODE_PASSWORD: solo vale la de service.json. Se quita del entorno
+# para que no la hereden el servicio ni los shells de los agentes.
 password="${OPENCODE_PASSWORD:-${OPENCODE_SERVER_PASSWORD:-}}"
+unset OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD
 if [ -n "$password" ]; then
-  opencode service set password "$password"
+  "$opencode" service set password "$password"
 else
   log "sin OPENCODE_PASSWORD: el servicio genera una y la guarda; verla con 'opencode service get password'"
 fi
@@ -128,7 +152,7 @@ tail_pid=$!
 
 stop() {
   log "parando el servicio"
-  opencode service stop || true
+  "$opencode" service stop || true
   kill "$tail_pid" 2>/dev/null || true
   if [ -n "$guard_pid" ]; then
     kill "$guard_pid" 2>/dev/null || true
@@ -140,7 +164,7 @@ trap stop TERM INT
 
 start_guard
 
-if ! opencode service start; then
+if ! "$opencode" service start; then
   log "opencode service start ha fallado"
   kill "$tail_pid" 2>/dev/null || true
   exit 1
