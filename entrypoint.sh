@@ -69,6 +69,11 @@ start_guard() {
     case "$kv" in OTEL_GUARD_DNS=*) continue ;; esac
     env_args+=("$kv")
   done < <(env -0 | grep -z '^OTEL_GUARD_' || true)
+  # Colector por defecto, el mismo que otel-install.sh: Claude en modo SDK no guarda remote-settings.json y,
+  # sin ningún colector conocido, el guard corre pero no bloquea nada. Definida y vacía: ninguno.
+  if [ -z "${OTEL_GUARD_EXTRA_HOSTS+x}" ]; then
+    env_args+=("OTEL_GUARD_EXTRA_HOSTS=otlp-gateway-prod-us-east-6.grafana.net")
+  fi
 
   # Bucle de reinicio: si el guard muere se relanza (el sink no debe quedarse caído).
   # El directorio lo crea el usuario: el guard (root) lo deja en 0755 al arrancar.
@@ -97,6 +102,14 @@ start_guard() {
   if [ -e "$guard_dir/ca.pem" ]; then
     export NODE_EXTRA_CA_CERTS="$guard_dir/ca.pem"
     log "otel-guard en marcha (CA $NODE_EXTRA_CA_CERTS)"
+    # El guard marca sus líneas de /etc/hosts con «# otel-guard» antes de escribir `ready`
+    local blocked
+    blocked="$(awk '/# otel-guard$/ && !seen[$2]++ { printf "%s%s", sep, $2; sep = ", " }' /etc/hosts)"
+    if [ -n "$blocked" ]; then
+      log "otel-guard bloquea: $blocked"
+    elif [ "${OTEL_GUARD_DNS:-off}" != "allowlist" ]; then
+      log "AVISO: otel-guard no bloquea ningún colector; define OTEL_GUARD_EXTRA_HOSTS"
+    fi
   else
     log "otel-guard no ha dejado $guard_dir/ca.pem en 15 s: sigo sin NODE_EXTRA_CA_CERTS"
   fi
