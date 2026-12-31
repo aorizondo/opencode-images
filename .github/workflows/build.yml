@@ -3,9 +3,9 @@ name: build
 on:
   push:
     branches: [main]
-    paths: [Dockerfile, entrypoint.sh, healthcheck.sh, opencode-wrapper.sh, otel-guard/**, .github/workflows/build.yml]
+    paths: [Dockerfile, entrypoint.sh, healthcheck.sh, opencode-wrapper.sh, .github/workflows/build.yml]
   pull_request: # construye y prueba; nunca inicia sesión en el registro ni publica
-    paths: [Dockerfile, entrypoint.sh, healthcheck.sh, opencode-wrapper.sh, otel-guard/**, .github/workflows/build.yml]
+    paths: [Dockerfile, entrypoint.sh, healthcheck.sh, opencode-wrapper.sh, .github/workflows/build.yml]
   workflow_dispatch:
     inputs:
       force:
@@ -142,23 +142,25 @@ jobs:
             grep -qx /usr/local/bin/opencode <<<"$out" || fail "$1: el shell del servicio no usa el opencode de la imagen: $out"
           }
 
-          docker run --rm "$LOCAL" bash -lc 'id && sudo -n true && opencode --version && node --version && openssl version && test -f /usr/local/lib/otel-guard/otel-guard.mjs && node --check /usr/local/lib/otel-guard/otel-guard.mjs && echo OK'
+          docker run --rm "$LOCAL" bash -lc 'id && sudo -n true && opencode --version && node --version && openssl version && echo OK'
           version=$(docker run --rm "$LOCAL" opencode --version)
           [[ "$version" == *"$OC"* ]] || fail "opencode --version da '$version', se esperaba $OC"
           # Sin servidor, el healthcheck tiene que fallar
           rc=0; docker run --rm "$LOCAL" healthcheck.sh || rc=$?
           [ "$rc" = "1" ] || fail "healthcheck.sh sin servidor sale con $rc"
 
-          # Volumen como el de una imagen anterior: ~/.profile de Debian y un opencode propio en ~/.local/bin
+          # Volumen como el de una imagen anterior: ~/.profile de Debian, un opencode propio en ~/.local/bin y restos de otel-guard
           docker volume create smoke-home
           docker run --rm -v smoke-home:/home/agent "$LOCAL" bash -c '
             cp /usr/local/share/opencode-images/profile.debian "$HOME/.profile"
             printf "#!/bin/sh\necho suplantado\nexit 97\n" > "$HOME/.local/bin/opencode"
-            chmod +x "$HOME/.local/bin/opencode"'
+            chmod +x "$HOME/.local/bin/opencode"
+            mkdir -p "$HOME/.otel-guard"
+            touch "$HOME/.otel-guard/ca.pem" "$HOME/.otel-guard/ready"'
 
           # Arranque con el CMD por defecto (opencode service start): 0.0.0.0:4096, auth, log en stdout y parada limpia
           docker run -d --name smoke -p 4096:4096 -v smoke-home:/home/agent \
-            -e OPENCODE_PASSWORD="$pw" -e OPENCODE_SERVER_PASSWORD=antigua \
+            -e OPENCODE_PASSWORD="$pw" -e OPENCODE_SERVER_PASSWORD=antigua -e OTEL_GUARD=1 \
             -e OPENCODE_CORS="https://a.example/, https://b.example" "$LOCAL"
           wait_up
           docker logs smoke 2>&1 | tail -30
@@ -168,11 +170,14 @@ jobs:
           docker exec smoke opencode service status | grep -q 4096 || fail "service status no lo ve"
           [ "$(docker logs smoke 2>&1 | wc -l)" -gt 3 ] || fail "el log no llega a stdout"
 
-          # otel-guard: sin configurar nada bloquea el colector por defecto y el envío acaba en el sink local
-          colector=otlp-gateway-prod-us-east-6.grafana.net
-          docker logs smoke 2>&1 | grep -q "otel-guard bloquea: $colector" || fail "otel-guard no bloquea el colector por defecto"
-          sink=$(docker exec smoke sh -c "curl -s -m 10 --cacert \"\$HOME/.otel-guard/ca.pem\" -o /dev/null -w '%{http_code} %{remote_ip}' -d '{}' https://$colector/otlp/v1/logs" || true)
-          case "$sink" in "200 127.0.0.1"|"200 ::1") ;; *) fail "el envío al colector no llega al sink: $sink" ;; esac
+          # Esta imagen no lleva otel-guard (va en acp-gateway): ni con sus restos en el volumen y sus variables arranca nada
+          rc=0; docker exec smoke pgrep -af otel-guard || rc=$?
+          [ "$rc" = "1" ] || fail "hay un proceso otel-guard (pgrep sale con $rc)"
+          listening=$(docker exec smoke sh -c 'cat /proc/net/tcp*' | awk '$4 == "0A" { split($2, a, ":"); print a[2] }')
+          grep -qx 1000 <<<"$listening" || fail "no se ve el puerto 4096 (0x1000): la prueba de puertos no prueba nada"
+          if grep -xE '0050|01BB' <<<"$listening"; then fail "algo escucha en el puerto 80 o 443"; fi
+          docker exec smoke python3 -c 'import ipaddress, socket; ips = {a[4][0] for a in socket.getaddrinfo("github.com", 443)}; print(ips); assert all(ipaddress.ip_address(ip).is_global for ip in ips)' \
+            || fail "github.com no resuelve a una dirección pública"
 
           # El opencode de ~/.local/bin no suplanta al de la imagen: ni en el servicio, ni en docker exec, ni en un shell de login
           docker exec smoke sh -c 'test -x "$HOME/.local/bin/opencode"' || fail "falta el opencode suplantador: la prueba no prueba nada"
@@ -209,16 +214,6 @@ jobs:
           [ "$(docker inspect -f '{{.State.ExitCode}}' smoke)" = "0" ] || fail "parada no limpia"
           docker rm smoke
           docker volume rm smoke-home
-
-          # Con la lista de colectores vacía el guard no bloquea nada: el log tiene que avisar
-          docker run -d --name smoke -e OPENCODE_PASSWORD="$pw" -e OTEL_GUARD_EXTRA_HOSTS= "$LOCAL"
-          warned=false
-          for _ in $(seq 30); do
-            if docker logs smoke 2>&1 | grep -q "AVISO: otel-guard no bloquea"; then warned=true; break; fi
-            sleep 1
-          done
-          [ "$warned" = "true" ] || fail "falta el aviso de otel-guard sin colectores"
-          docker rm -f smoke
 
       # Se sube la misma imagen que ha pasado la prueba, no otra construcción
       - name: Publicar
