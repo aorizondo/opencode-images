@@ -3,15 +3,18 @@ name: build
 on:
   push:
     branches: [main]
-    paths: [Dockerfile, entrypoint.sh, otel-guard/**, .github/workflows/build.yml]
+    paths: [Dockerfile, entrypoint.sh, healthcheck.sh, opencode-wrapper.sh, otel-guard/**, .github/workflows/build.yml]
+  pull_request: # construye y prueba; nunca inicia sesión en el registro ni publica
+    paths: [Dockerfile, entrypoint.sh, healthcheck.sh, opencode-wrapper.sh, otel-guard/**, .github/workflows/build.yml]
   workflow_dispatch:
     inputs:
       force:
-        description: Reconstruir aunque la versión ya exista
+        description: Reconstruir desde cero (sin caché)
         type: boolean
         default: false
   schedule:
     - cron: "17 6 * * *" # diario: publica si hay OpenCode nuevo o el repo cambió
+    - cron: "47 3 * * 0" # semanal: siempre reconstruye desde cero (parches de Debian y Node); ver WEEKLY abajo
 
 permissions:
   contents: read
@@ -19,12 +22,14 @@ permissions:
 
 env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/opencode-images
+  # Etiqueta local: la imagen solo recibe las del registro después de pasar la prueba
+  LOCAL: opencode-images:prueba
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolver versiones
         id: v
@@ -39,7 +44,8 @@ jobs:
           echo "tag=$oc-$sha" >> "$GITHUB_OUTPUT"
           echo "OpenCode $oc · Node $node · etiqueta $oc-$sha"
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
+        if: github.event_name != 'pull_request'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -47,51 +53,169 @@ jobs:
 
       - name: ¿Ya publicada?
         id: exists
+        env:
+          TAG: ${{ steps.v.outputs.tag }}
+          EVENT: ${{ github.event_name }}
+          WEEKLY: ${{ github.event.schedule == '47 3 * * 0' }}
+          FORCE: ${{ inputs.force }}
         run: |
-          if [ "${{ github.event_name }}" = "schedule" ] && docker manifest inspect "$IMAGE:${{ steps.v.outputs.tag }}" >/dev/null 2>&1; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"; echo "Sin cambios: $IMAGE:${{ steps.v.outputs.tag }} ya existe"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fresh=false; exists=false; skip=false
+          if [ "$WEEKLY" = "true" ] || [ "$FORCE" = "true" ]; then fresh=true; fi
+          # En un PR no se mira el registro: siempre se construye y se prueba
+          if [ "$EVENT" != "pull_request" ]; then
+            if out=$(docker manifest inspect "$IMAGE:$TAG" 2>&1); then
+              exists=true
+            elif ! grep -qiE 'no such manifest|manifest unknown|name unknown|not found' <<<"$out"; then
+              # Un fallo de red no es «no existe»: seguir podría pisar una etiqueta inmutable
+              echo "$out"; echo "no se puede consultar $IMAGE:$TAG"; exit 1
+            fi
           fi
+          if [ "$EVENT" = "schedule" ] && [ "$fresh" = "false" ] && [ "$exists" = "true" ]; then
+            skip=true; echo "Sin cambios: $IMAGE:$TAG ya existe"
+          fi
+          { echo "fresh=$fresh"; echo "exists=$exists"; echo "skip=$skip"; } >> "$GITHUB_OUTPUT"
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
         if: steps.exists.outputs.skip != 'true'
 
-      - uses: docker/build-push-action@v6
+      # Se construye en el runner sin publicar: `load` la deja en el Docker local para probarla
+      - uses: docker/build-push-action@v7
         if: steps.exists.outputs.skip != 'true'
         with:
           context: .
-          push: true
+          load: true
+          pull: true
+          no-cache: ${{ steps.exists.outputs.fresh == 'true' }}
           platforms: linux/amd64
           build-args: |
             OPENCODE_VERSION=${{ steps.v.outputs.opencode }}
             NODE_VERSION=${{ steps.v.outputs.node }}
-          tags: |
-            ${{ env.IMAGE }}:latest
-            ${{ env.IMAGE }}:${{ steps.v.outputs.opencode }}
-            ${{ env.IMAGE }}:${{ steps.v.outputs.tag }}
+          tags: ${{ env.LOCAL }}
           labels: |
             org.opencode.version=${{ steps.v.outputs.opencode }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max' || '' }}
 
       - name: Prueba rápida
         if: steps.exists.outputs.skip != 'true'
+        env:
+          OC: ${{ steps.v.outputs.opencode }}
         run: |
-          docker run --rm "$IMAGE:${{ steps.v.outputs.tag }}" bash -lc 'id && sudo -n true && opencode --version && node --version && openssl version && test -f /usr/local/lib/otel-guard/otel-guard.mjs && node --check /usr/local/lib/otel-guard/otel-guard.mjs && echo OK'
+          pw=smoke
+          url=http://127.0.0.1:4096
+          fail() { echo "FALLO: $*"; docker logs smoke 2>&1 | tail -30; exit 1; }
+          http() { curl -s -m 10 -o /dev/null -w '%{http_code}' "$@" || true; }
+          wait_up() {
+            local code=""
+            for _ in $(seq 60); do
+              code=$(http -u "opencode:$pw" "$url/")
+              [ "$code" = "200" ] && return 0
+              sleep 2
+            done
+            fail "el servicio no responde (HTTP $code)"
+          }
+          service_pid() { docker exec smoke sh -c 'jq -r .pid "$HOME/.local/state/opencode/service.json"'; }
+          # Ejecuta un comando en un shell lanzado por el servicio, como los de los agentes, y devuelve su salida
+          service_shell() {
+            local id status=""
+            id=$(jq -n --arg c "$1" '{command: $c}' \
+              | curl -fsS -m 60 -u "opencode:$pw" -H 'content-type: application/json' -d @- "$url/api/shell" | jq -r .data.id)
+            for _ in $(seq 30); do
+              status=$(curl -fsS -m 10 -u "opencode:$pw" "$url/api/shell/$id" | jq -r .data.status)
+              [ "$status" = "exited" ] && break
+              sleep 1
+            done
+            curl -fsS -m 10 -u "opencode:$pw" "$url/api/shell/$id/output" | jq -r .data.output
+          }
+          check_auth() {
+            local code
+            code=$(http -u "opencode:$pw" "$url/api/session"); [ "$code" = "200" ] || fail "$1: con contraseña HTTP $code"
+            code=$(http "$url/api/session"); [ "$code" = "401" ] || fail "$1: sin contraseña HTTP $code"
+            code=$(http -u opencode:antigua "$url/api/session"); [ "$code" = "401" ] || fail "$1: contraseña errónea HTTP $code"
+          }
+          # Shell del servicio: sin variables de contraseña y con el opencode de la imagen
+          check_shell() {
+            local out
+            out=$(service_shell 'echo inicio; env | cut -d= -f1; command -v opencode; echo fin')
+            grep -qx inicio <<<"$out" && grep -qx fin <<<"$out" && grep -qx HOME <<<"$out" || fail "$1: el shell del servicio no da su salida: $out"
+            if grep -E '^OPENCODE_(SERVER_)?PASSWORD$' <<<"$out"; then fail "$1: el shell del servicio hereda la contraseña"; fi
+            grep -qx /usr/local/bin/opencode <<<"$out" || fail "$1: el shell del servicio no usa el opencode de la imagen: $out"
+          }
+
+          docker run --rm "$LOCAL" bash -lc 'id && sudo -n true && opencode --version && node --version && openssl version && test -f /usr/local/lib/otel-guard/otel-guard.mjs && node --check /usr/local/lib/otel-guard/otel-guard.mjs && echo OK'
+          version=$(docker run --rm "$LOCAL" opencode --version)
+          [[ "$version" == *"$OC"* ]] || fail "opencode --version da '$version', se esperaba $OC"
+          # Sin servidor, el healthcheck tiene que fallar
+          rc=0; docker run --rm "$LOCAL" healthcheck.sh || rc=$?
+          [ "$rc" = "1" ] || fail "healthcheck.sh sin servidor sale con $rc"
+
+          # Volumen como el de una imagen anterior: ~/.profile de Debian y un opencode propio en ~/.local/bin
+          docker volume create smoke-home
+          docker run --rm -v smoke-home:/home/agent "$LOCAL" bash -c '
+            cp /usr/local/share/opencode-images/profile.debian "$HOME/.profile"
+            printf "#!/bin/sh\necho suplantado\nexit 97\n" > "$HOME/.local/bin/opencode"
+            chmod +x "$HOME/.local/bin/opencode"'
+
           # Arranque con el CMD por defecto (opencode service start): 0.0.0.0:4096, auth, log en stdout y parada limpia
-          docker run -d --name smoke -p 4096:4096 -e OPENCODE_PASSWORD=smoke \
-            -e OPENCODE_CORS="https://a.example/, https://b.example" "$IMAGE:${{ steps.v.outputs.tag }}"
-          for i in $(seq 30); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' -u opencode:smoke http://127.0.0.1:4096/ || true)
-            [ "$code" = "200" ] && break; sleep 2
-          done
+          docker run -d --name smoke -p 4096:4096 -v smoke-home:/home/agent \
+            -e OPENCODE_PASSWORD="$pw" -e OPENCODE_SERVER_PASSWORD=antigua \
+            -e OPENCODE_CORS="https://a.example/, https://b.example" "$LOCAL"
+          wait_up
           docker logs smoke 2>&1 | tail -30
-          [ "$code" = "200" ] || { echo "el servicio no responde (HTTP $code)"; exit 1; }
-          curl -fsS -u opencode:smoke http://127.0.0.1:4096/ | grep -qi '<html' || { echo "no sirve la web"; exit 1; }
-          [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4096/api/session)" != "200" ] || { echo "API sin auth"; exit 1; }
-          docker exec smoke opencode service status | grep -q 4096 || { echo "service status no lo ve"; exit 1; }
-          [ "$(docker logs smoke 2>&1 | wc -l)" -gt 3 ] || { echo "el log no llega a stdout"; exit 1; }
+          curl -fsS -u "opencode:$pw" "$url/" | grep -qi '<html' || fail "no sirve la web"
+          check_auth arranque
+          check_shell arranque
+          docker exec smoke opencode service status | grep -q 4096 || fail "service status no lo ve"
+          [ "$(docker logs smoke 2>&1 | wc -l)" -gt 3 ] || fail "el log no llega a stdout"
+
+          # El opencode de ~/.local/bin no suplanta al de la imagen: ni en el servicio, ni en docker exec, ni en un shell de login
+          docker exec smoke sh -c 'test -x "$HOME/.local/bin/opencode"' || fail "falta el opencode suplantador: la prueba no prueba nada"
+          exe=$(docker exec smoke readlink "/proc/$(service_pid)/exe")
+          [ "$exe" = "/usr/local/lib/opencode/opencode" ] || fail "el servicio corre $exe"
+          [ "$(docker exec smoke sh -c 'command -v opencode')" = "/usr/local/bin/opencode" ] || fail "docker exec usa otro opencode"
+          [ "$(docker exec smoke bash -lc 'command -v opencode')" = "/usr/local/bin/opencode" ] || fail "el shell de login usa otro opencode"
+
+          # HEALTHCHECK: consulta sin credenciales, así que «healthy» significa que el 401 cuenta como vivo
+          health=""
+          for _ in $(seq 45); do
+            health=$(docker inspect -f '{{.State.Health.Status}}' smoke)
+            [ "$health" = "healthy" ] && break
+            sleep 2
+          done
+          [ "$health" = "healthy" ] || fail "HEALTHCHECK: $health"
+
+          # `docker exec` trae la contraseña en su entorno: el servicio reiniciado desde ahí tampoco debe heredarla
+          old_pid=$(service_pid)
+          docker exec smoke opencode service restart || fail "service restart"
+          wait_up
+          new_pid=$(service_pid)
+          [ "$new_pid" != "$old_pid" ] || fail "service restart no ha cambiado el pid"
+          check_auth reinicio
+          check_shell reinicio
+          followed=false
+          for _ in $(seq 15); do # el entrypoint mira el pid cada 5 s
+            if docker logs smoke 2>&1 | grep -q "servicio reiniciado (pid $new_pid)"; then followed=true; break; fi
+            sleep 2
+          done
+          [ "$followed" = "true" ] || fail "el entrypoint no sigue al servicio reiniciado"
+
           docker stop -t 20 smoke
-          [ "$(docker inspect -f '{{.State.ExitCode}}' smoke)" = "0" ] || { docker logs smoke 2>&1 | tail -10; echo "parada no limpia"; exit 1; }
+          [ "$(docker inspect -f '{{.State.ExitCode}}' smoke)" = "0" ] || fail "parada no limpia"
           docker rm smoke
+          docker volume rm smoke-home
+
+      # Se sube la misma imagen que ha pasado la prueba, no otra construcción
+      - name: Publicar
+        if: github.event_name != 'pull_request' && steps.exists.outputs.skip != 'true'
+        env:
+          OC: ${{ steps.v.outputs.opencode }}
+          TAG: ${{ steps.v.outputs.tag }}
+          EXISTS: ${{ steps.exists.outputs.exists }}
+        run: |
+          # <versión>-<sha> no se pisa nunca (hay quien la fija): si ya existe, la reconstrucción lleva la fecha detrás
+          if [ "$EXISTS" = "true" ]; then TAG="$TAG-$(date -u +%Y%m%d%H%M)"; fi
+          for t in "$TAG" "$OC" latest; do
+            docker tag "$LOCAL" "$IMAGE:$t"
+            docker push "$IMAGE:$t"
+          done
+          echo "Publicada $IMAGE:$TAG (también $OC y latest)" | tee -a "$GITHUB_STEP_SUMMARY"
