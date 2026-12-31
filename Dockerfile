@@ -54,11 +54,6 @@ RUN groupadd --gid "${USER_GID}" "${USERNAME}" \
     && mkdir -p /workspace && chown "${USER_UID}:${USER_GID}" /workspace
 
 COPY --chmod=0755 entrypoint.sh healthcheck.sh /usr/local/bin/
-# Guard de telemetría de Claude Code (copia vendorizada de acp-openai-gateway; lo
-# arranca el entrypoint como root, con el node de la imagen, antes del servicio)
-# Se copia el directorio entero: con un fichero suelto, BuildKit aplicaba el --chmod también al
-# directorio padre que crea (0644, sin x) y el usuario no podía entrar en él.
-COPY --chmod=0755 otel-guard/ /usr/local/lib/otel-guard/
 # Shells de login (bash -l, docker exec … bash -l) reinician PATH desde /etc/profile: recuperar ~/.local/bin.
 # Siempre detrás de /usr/local/bin: un opencode (o node) en el volumen no debe suplantar al de la imagen.
 RUN printf '%s\n' 'export PATH="/usr/local/sbin:/usr/local/bin:$HOME/.local/bin:$PATH"' \
@@ -75,7 +70,7 @@ WORKDIR /workspace
 EXPOSE 4096
 VOLUME ["/home/agent", "/workspace"]
 
-# Primer arranque: chown de volúmenes, hasta 15 s del guard y hasta 120 s de `opencode service start`.
+# Primer arranque: chown de volúmenes y hasta 120 s de `opencode service start`.
 # Con 3 fallos cada 30 s, un `opencode service restart` no llega a marcarlo como enfermo.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=180s --start-interval=3s --retries=3 \
   CMD ["/usr/local/bin/healthcheck.sh"]
